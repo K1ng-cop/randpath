@@ -1,0 +1,20 @@
+# secrets
+.env
+
+# python
+.venv/
+__pycache__/
+*.pyc
+
+# dbt
+transformations/dbt_project/target/
+transformations/dbt_project/logs/
+transformations/dbt_project/dbt_packages/
+
+# data: never commit real or generated financial records
+data/private/
+data/synthetic/*.csv
+data/synthetic/*.parquet
+
+# airflow
+orchestration/logs/
