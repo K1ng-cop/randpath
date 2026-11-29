@@ -29,7 +29,8 @@ from ingestion.sources.synthetic import catalog
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_OUT = REPO_ROOT / "data" / "synthetic" / "output"
 
-INCOME_BASIS_CENTS = 2_400_000  # variable spend amounts are set for this monthly income
+MAX_FIXED_SHARE = 0.60  # debit orders never take more than 60% of income
+VARIABLE_SPEND_RANGE = (0.70, 1.05)  # share of what's left after debit orders
 POSTING_LAG_DAYS = (0, 0, 0, 1, 2)  # card purchases can post a day or two later
 OVERLAP_PROBABILITY = 0.15  # chance a statement repeats the last days of the previous one
 OVERLAP_DAYS = 3
@@ -85,11 +86,18 @@ def money(cents: int) -> str:
 def make_customer(rng: random.Random) -> Customer:
     segment = rng.choices(catalog.SEGMENTS, weights=[s.weight for s in catalog.SEGMENTS])[0]
     income = rng.randint(segment.income_min_cents, segment.income_max_cents)
-    fixed = [
-        (cost, round(income * rng.uniform(cost.pct_min, cost.pct_max) / 100))
-        for cost in catalog.FIXED_COSTS
-        if rng.random() < cost.probability
-    ]
+
+    # Debit orders in priority order (rent first), capped at MAX_FIXED_SHARE of income.
+    # Both random draws always happen, so the sequence stays deterministic.
+    fixed: list[tuple[catalog.FixedCost, int]] = []
+    committed = 0
+    for cost in catalog.FIXED_COSTS:
+        has_it = rng.random() < cost.probability
+        amount = round(income * rng.uniform(cost.pct_min, cost.pct_max) / 100)
+        if has_it and committed + amount <= income * MAX_FIXED_SHARE:
+            fixed.append((cost, amount))
+            committed += amount
+
     return Customer(
         customer_id=str(uuid.UUID(int=rng.getrandbits(128), version=4)),
         first_name=rng.choice(catalog.FIRST_NAMES),
@@ -119,6 +127,7 @@ def month_transactions(rng: random.Random, c: Customer, year: int, month: int) -
     def add(d: date, description: str, category: str, amount_cents: int, lag: int = 0) -> None:
         txns.append(Txn(d, d + timedelta(days=lag), description, category, amount_cents))
 
+    # Income
     seg = c.segment
     if seg.payday is None:
         # Irregular income: 1-4 payments totalling 40%-160% of the usual month.
@@ -131,17 +140,28 @@ def month_transactions(rng: random.Random, c: Customer, year: int, month: int) -
         description = seg.income_description.format(employer=c.employer)
         add(payday_for(year, month, seg.payday), description, "income", c.monthly_income_cents)
 
+    # Debit orders
     for cost, amount in c.fixed_costs:
         add(date(year, month, min(cost.day, dim)), cost.description, cost.category, -amount)
 
-    scale = min(max(c.monthly_income_cents / INCOME_BASIS_CENTS, 0.1), 2.5)
+    # Day-to-day spending: the catalog sets the mix, the budget sets the total.
+    # The budget uses the customer's usual income, so irregular earners still have bad months.
+    fixed_total = sum(amount for _, amount in c.fixed_costs)
+    budget = max(c.monthly_income_cents - fixed_total, 0)
+    target = round(budget * rng.uniform(*VARIABLE_SPEND_RANGE))
+
+    purchases = []
     for spend in catalog.VARIABLE_SPEND:
         for _ in range(rng.randint(*spend.per_month)):
-            merchant = rng.choice(spend.merchants)
-            amount = round(rng.randint(*spend.amount_cents) * scale)
-            lag = rng.choice(POSTING_LAG_DAYS) if spend.prefix else 0
-            add(date(year, month, rng.randint(1, dim)), f"{spend.prefix}{merchant}", spend.category, -amount, lag)
+            purchases.append((spend, rng.choice(spend.merchants), rng.randint(*spend.amount_cents), rng.randint(1, dim)))
 
+    raw_total = sum(raw for _, _, raw, _ in purchases) or 1
+    for spend, merchant, raw, day in purchases:
+        amount = max(round(raw * target / raw_total), 100)  # at least R1.00
+        lag = rng.choice(POSTING_LAG_DAYS) if spend.prefix else 0
+        add(date(year, month, day), f"{spend.prefix}{merchant}", spend.category, -amount, lag)
+
+    # Bank fee
     if c.monthly_fee_cents:
         add(date(year, month, dim), "MONTHLY ACCOUNT FEE", "bank_fees", -c.monthly_fee_cents)
     return txns
