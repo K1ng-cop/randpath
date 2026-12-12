@@ -13,7 +13,7 @@ import argparse
 import hashlib
 import json
 import sys
-from collections import Counter
+from psycopg.rows import dict_row
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -24,6 +24,8 @@ from psycopg.types.json import Jsonb
 from ingestion.db import connect
 from ingestion.extractors.formats import ParseError
 from ingestion.extractors.statement import extract_statement
+from ingestion.logging_config import setup_logging
+from ingestion.runs import ingestion_run
 from ingestion.validators.statement_rules import ValidationReport, validate_statement
 
 
@@ -40,10 +42,10 @@ class LoadResult:
 INSERT_BATCH = """
 INSERT INTO bronze.ingestion_batch (
     customer_id, source_system, batch_type, original_filename, source_columns,
-    content_sha256, file_size_bytes, source_schema_version, row_count, status, loaded_at
+    content_sha256, file_size_bytes, source_schema_version, row_count, status, loaded_at, run_id
 ) VALUES (
     %(customer_id)s, %(source_system)s, %(batch_type)s, %(original_filename)s, %(source_columns)s,
-    %(content_sha256)s, %(file_size_bytes)s, %(source_schema_version)s, %(row_count)s, %(status)s, now()
+    %(content_sha256)s, %(file_size_bytes)s, %(source_schema_version)s, %(row_count)s, %(status)s, now(), %(run_id)s
 )
 RETURNING batch_id
 """
@@ -106,6 +108,7 @@ def load_statement(
     customer_id: str,
     batch_type: str = "csv_upload",
     today: date | None = None,
+    run_id: int | None = None,
 ) -> LoadResult:
     data = path.read_bytes()
     content_sha256 = hashlib.sha256(data).hexdigest()
@@ -122,6 +125,7 @@ def load_statement(
         "original_filename": path.name,
         "content_sha256": content_sha256,
         "file_size_bytes": len(data),
+        "run_id": run_id,
     }
     report: ValidationReport | None
     try:
@@ -172,7 +176,9 @@ def main() -> int:
     source.add_argument("--synthetic", type=Path, help="generator output folder (reads manifest.json)")
     source.add_argument("--customer-id", help="customer the files belong to")
     parser.add_argument("files", nargs="*", type=Path)
+    parser.add_argument("--log-level", default="INFO", help="DEBUG shows one line per loaded file")
     args = parser.parse_args()
+    setup_logging(args.log_level)
 
     if args.synthetic:
         manifest = json.loads((args.synthetic / "manifest.json").read_text())
@@ -181,20 +187,24 @@ def main() -> int:
         if not args.files:
             parser.error("give at least one file with --customer-id")
         jobs = [(path, args.customer_id, "csv_upload") for path in args.files]
+    run_source = "synthetic" if args.synthetic else "csv_upload"
 
-    results = []
     with connect(autocommit=True) as conn:  # each file then gets its own real transaction
-        for path, customer_id, batch_type in jobs:
-            results.append(load_statement(conn, path, customer_id, batch_type))
+        with ingestion_run(conn, source=run_source, triggered_by="cli") as run:
+            for path, customer_id, batch_type in jobs:
+                run.record(load_statement(conn, path, customer_id, batch_type, run_id=run.run_id))
+        with conn.cursor(row_factory=dict_row) as cur:
+            q = cur.execute("SELECT * FROM ops.v_ingestion_quality WHERE run_id = %s", (run.run_id,)).fetchone()
 
-    statuses = Counter(r.status for r in results)
-    print(f"files      {len(results)}")
-    for status, count in sorted(statuses.items()):
-        print(f"  {status:<24}{count}")
-    print(f"raw rows   {sum(r.rows for r in results)}")
-    print(f"rejected   {sum(r.rejected for r in results)}")
-    for rule, count in sorted(Counter(r.file_rule for r in results if r.file_rule).items()):
-        print(f"  file rule {rule:<14}{count}")
+    def pct(value) -> str:
+        return "n/a" if value is None else f"{value}%"
+
+    print(f"run {q['run_id']}  {q['status']}  in {q['duration_seconds']}s")
+    print(f"  files    seen {q['files_seen']}  loaded {q['files_loaded']}  "
+          f"failed {q['files_failed']}  skipped {q['files_skipped']}")
+    print(f"  rows     loaded {q['rows_loaded']}  rejected {q['rows_rejected']}")
+    print(f"  quality  file success {pct(q['file_success_pct'])}  invalid rows {pct(q['invalid_row_pct'])}  "
+          f"duplicates {pct(q['duplicate_row_pct'])}")
     return 0
 
 
